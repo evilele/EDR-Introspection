@@ -15,6 +15,8 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "TestDLL", "Tests\TestDLL\Te
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "MitigationsTest", "Tests\MitigationsTest\MitigationsTest.vcxproj", "{29A96B6D-955F-4717-93D3-A0B1645A0409}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "NtdllHooker", "misc\NtdllHooker\NtdllHooker.vcxproj", "{BFBED5D2-CCF1-49B6-9786-C1BA89171616}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|x64 = Debug|x64
@@ -71,6 +73,14 @@ Global
 		{29A96B6D-955F-4717-93D3-A0B1645A0409}.Release|x64.Build.0 = Release|x64
 		{29A96B6D-955F-4717-93D3-A0B1645A0409}.Release|x86.ActiveCfg = Release|Win32
 		{29A96B6D-955F-4717-93D3-A0B1645A0409}.Release|x86.Build.0 = Release|Win32
+		{BFBED5D2-CCF1-49B6-9786-C1BA89171616}.Debug|x64.ActiveCfg = Debug|x64
+		{BFBED5D2-CCF1-49B6-9786-C1BA89171616}.Debug|x64.Build.0 = Debug|x64
+		{BFBED5D2-CCF1-49B6-9786-C1BA89171616}.Debug|x86.ActiveCfg = Debug|Win32
+		{BFBED5D2-CCF1-49B6-9786-C1BA89171616}.Debug|x86.Build.0 = Debug|Win32
+		{BFBED5D2-CCF1-49B6-9786-C1BA89171616}.Release|x64.ActiveCfg = Release|x64
+		{BFBED5D2-CCF1-49B6-9786-C1BA89171616}.Release|x64.Build.0 = Release|x64
+		{BFBED5D2-CCF1-49B6-9786-C1BA89171616}.Release|x86.ActiveCfg = Release|Win32
+		{BFBED5D2-CCF1-49B6-9786-C1BA89171616}.Release|x86.Build.0 = Release|Win32
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

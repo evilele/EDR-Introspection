@@ -379,13 +379,12 @@ FodyWeavers.xsd
 !/x64/Release/EDRi.exe
 !/x64/Release/ETWDump.exe
 !/x64/Release/InjectLoader.exe
-!/x64/Release/ReadPEB.exe
+!/x64/Release/NtdllHooker.dll
 !/x64/Release/Handler.exe
 !/x64/Release/TestEXE.exe
 !/x64/Release/Tests.exe
 !/x64/Release/TestDLL.dll
 !/x64/Release/MitigationsTest.exe
-!/x64/Release/FileCopier.dll
 
 
 # pdb offsets
