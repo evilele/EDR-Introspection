@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #ifndef HANDLE
 typedef void* HANDLE;
@@ -28,13 +29,8 @@ enum Executor {
 extern std::string g_libThreadlessHook;
 extern std::string g_funcThreadlessHook;
 
-typedef struct _OPTIMAL_THREAD {
-    HANDLE hThread;
-    int score;
-	Executor execType;
-} OPTIMAL_THREAD, *POPTIMAL_THREAD;
-
-bool InjectDll(DWORD pid, const std::string& dllPath, HANDLE hProcess, Injection injectionType, Executor execType, bool riskInstability, bool debug);
+bool InjectDll(DWORD pid, const std::string& dllPath, HANDLE hProcess, Injection injectionType, Executor execType, int riskInstabilityOpt, bool debugOpt, bool noTimeoutOpt);
 std::string GetInjectTypeStr(Injection injectType);
 std::string GetExecutorTypeStr(Executor execType);
-OPTIMAL_THREAD GetThreadForExecutor(DWORD targetProcessId, Executor exec, bool riskInstability, bool debug);
+std::vector<HANDLE> GetFullAccessThreads(DWORD targetProcessId);
+HANDLE FindOptimalThread(const std::vector<HANDLE>& hThreads, Executor execType);

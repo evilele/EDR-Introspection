@@ -20,9 +20,10 @@ int main(int argc, char* argv[]) {
     usage += "           <DLL Path>\n"; 
     usage += "           <(L)oadLibrary | (H)ostMapped | (R)eflective | StopVia(T)hread | StopVia(S)ignal>\n";
     usage += "           <(C)reateRemoteThread | (H)ijackThread | (Q)ueueUserAPC | (T)hreadless@<lib>!<func>>\n";
-    usage += "           [RiskInstability]\n";
-    usage += "           [Debug]\n";
-    usage += "[*] Example: " + exeName + " 1234 C:\\path\\to\\dll.dll L C 0 1\n";
+    usage += "           [RiskInstability 0|1|2]\n";
+    usage += "           [Debug 0|1]\n";
+    usage += "           [NoTimeout 0|1]\n";
+    usage += "[*] Example: " + exeName + " 1234 C:\\path\\to\\dll.dll L C 0 1 0\n";
     usage += "[*] Limitations against EDRs: \n";
     usage += "      - all inject techniques need VM_Operation and VM_Write (usually denied via KernelCallbacks)\n";
     usage += "      - LoadLibrary denied by CodeIntegrity (non signed DLLs)\n";
@@ -36,7 +37,7 @@ int main(int argc, char* argv[]) {
         std::cout << usage;
         return 0;
     }
-    if (argc < 7) {
+    if (argc < 8) {
         std::cout << usage;
         return 1;
     }
@@ -118,16 +119,29 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    bool yoloMode = false;
-    if (argc > 5 && argv[5][0] == '1') {
-        std::cout << "[$] InjectLoader: Yolo mode activated, using any thread and ignore missing imports.\n";
-        yoloMode = true;
-    }
+    int yoloMode = 0;
+    try {
+        yoloMode = std::stoi(argv[5]);
+	}
+	catch (const std::exception&) {
+		std::cerr << "[!] InjectLoader: Invalid RiskInstability argument: " << argv[5] << "\n";
+		return 1;
+	}
+	if (yoloMode < 0 || yoloMode > 2) {
+		std::cerr << "[!] InjectLoader: RiskInstability argument must be 0, 1 or 2.\n";
+		return 1;
+	}
 
     bool debug = false;
-    if (argc > 6 && argv[6][0] == '1') {
+    if (argv[6][0] == '1') {
         std::cout << "[*] InjectLoader: Debug mode enabled.\n";
         debug = true;
+    }
+
+    bool noTimeout = false;
+    if (argv[7][0] == '1') {
+        std::cout << "[*] InjectLoader: No timeout mode enabled.\n";
+        noTimeout = true;
     }
 
     HANDLE hProc = NULL;
@@ -143,8 +157,9 @@ int main(int argc, char* argv[]) {
         "           inject '" << dllPath << "'\n"
         "         into PID " << pid << "\n"
         "            using " << actionStr << "\n"
-        "              and " << execStr << "\n";
-    bool ret = InjectDll(pid, dllPath, hProc, injectType, execType, yoloMode, debug);
+        "              and " << execStr << "\n"
+		"             with YoloMode=" << yoloMode << ", Debug=" << debug << ", NoTimeout=" << noTimeout << "\n";
+    bool ret = InjectDll(pid, dllPath, hProc, injectType, execType, yoloMode, debug, noTimeout);
     if (hProc) CloseHandle(hProc);
     return !ret;
 }

@@ -5,9 +5,15 @@
 #include <fstream>
 #include <cctype>
 #include <vector>
+#include <thread>
 
 #include "injector.h"
 #include "loaderUtils.h"
+
+// ------------------------ globals ------------------------ //
+int yoloMode = 0; // 0=safe, 1=ingore errors, 2=ingore and inject into all
+bool debug = false;
+bool noTimeout = false;
 
 // ------------------------ Paxai/DLLium ------------------------ //
 typedef HMODULE(WINAPI* f_LoadLibraryA)(const char* lpLibFileName);
@@ -500,10 +506,11 @@ int EvaluateThreadScoreForQueueAPC2(ULONG threadState, KWAIT_REASON waitReason) 
 }
 
 
-OPTIMAL_THREAD nullOptThread = { NULL, 0, NULL_EXECUTOR };
-
 // Unified thread selection function
-OPTIMAL_THREAD FindOptimalThread(const std::vector<HANDLE>& hThreads, Executor execType, bool yoloMode, bool debug) {
+HANDLE FindOptimalThread(const std::vector<HANDLE>& hThreads, Executor execType) {
+
+    if (debug)
+		printf("[+] Injector-Thread: Evaluating %zu threads for executor type %s\n", hThreads.size(), GetExecutorTypeStr(execType).c_str());
 
     // make sure this exec type makes sense
     ThreadScoreEvaluator EvaluateScore = nullptr;
@@ -516,11 +523,13 @@ OPTIMAL_THREAD FindOptimalThread(const std::vector<HANDLE>& hThreads, Executor e
         break;
     default:
         printf("[!] Injector-Thread: FindOptimalThread not implemented for %s\n", GetExecutorTypeStr(execType).c_str());
-        return nullOptThread;
+        return NULL;
     }
 
     HANDLE hBestThread = NULL;
     int bestThreadScore = -1;
+    int bestThreadState = -1;
+	int bestThreadWaitReason = -1;
 
     HANDLE hThreadMaxCpuTime = NULL;
     ULONGLONG maxCpuTime = 0;
@@ -538,37 +547,44 @@ OPTIMAL_THREAD FindOptimalThread(const std::vector<HANDLE>& hThreads, Executor e
         );
 
         if (status == 0) { // STATUS_SUCCESS
-            ULONGLONG cpuTime = threadInfo.KernelTime.QuadPart + threadInfo.UserTime.QuadPart;
+            ULONGLONG cpuTime = (threadInfo.KernelTime.QuadPart + threadInfo.UserTime.QuadPart);
             int score = EvaluateScore(threadInfo.ThreadState, threadInfo.WaitReason);
+            if (debug) {
+				printf("[+] Injector-Thread: Thread tid=%-5i has score=%d, state=%d, waitReason=%-2d, cpuTime=%lluus\n",
+					GetThreadId(hThread), score, threadInfo.ThreadState, threadInfo.WaitReason, cpuTime / 10); // convert 100ns to microsec
+            }
 
             if (score > bestThreadScore || (score == bestThreadScore && cpuTime > maxCpuTime)) {
                 hBestThread = hThread;
                 bestThreadScore = score;
-            }
+                bestThreadState = threadInfo.ThreadState;
+                bestThreadWaitReason = threadInfo.WaitReason;
 
-            if (cpuTime > maxCpuTime) {
-                hThreadMaxCpuTime = hThread;
-                maxCpuTime = cpuTime;
+                if (cpuTime > maxCpuTime) {
+                    hThreadMaxCpuTime = hThread;
+                    maxCpuTime = cpuTime;
+                }
             }
         }
     }
 
     if (debug && hBestThread != NULL) {
-        printf("[+] Injector-Thread: Best thread for %s is tid=%i with score %d\n", GetExecutorTypeStr(execType).c_str(), GetThreadId(hBestThread), bestThreadScore);
+        printf("[+] Injector-Thread: Best thread for %s is tid=%i with score=%d because state=%d waitReason=%d cpuTime=%lluus\n", 
+            GetExecutorTypeStr(execType).c_str(), GetThreadId(hBestThread), bestThreadScore, bestThreadState, bestThreadWaitReason, maxCpuTime/10);
     }
     if (hBestThread != NULL && bestThreadScore < 50) {
         printf("[-] Injector-Thread: Warning, no perfectly suitable thread found.");
-        if (yoloMode) {
+        if (yoloMode > 0) {
             printf(" Still continuing with the risk of a crash!\n");
-            return { hBestThread, bestThreadScore, execType };
+            return hBestThread;
         }
         else {
             printf(" Not continuing the injection, use RiskInstability to override!\n");
-            return nullOptThread;
+            return NULL;
         }
     }
 
-    return { hBestThread, bestThreadScore, execType };
+    return hBestThread;
 }
 
 BOOL CheckThreadHandleAccess(HANDLE hThread) {
@@ -593,10 +609,10 @@ BOOL CheckThreadHandleAccess(HANDLE hThread) {
 }
 
 // get McFullAccess mit Hendle
-OPTIMAL_THREAD GetThreadForExecutor(DWORD targetProcessId, Executor exec, bool yoloMode, bool debug) {
+std::vector<HANDLE> GetFullAccessThreads(DWORD targetProcessId) {
 
     if (debug)
-        printf("[+] Injector-Thread: Trying to get optimal thread handle to the remote process pid=%i for %s\n", targetProcessId, GetExecutorTypeStr(exec).c_str());
+        printf("[+] Injector-Thread: Getting full-access threads for pid=%i from current process\n", targetProcessId);
 
     ULONG bufferSize = 0x4000;
     ULONG returnLength = 0;
@@ -605,14 +621,14 @@ OPTIMAL_THREAD GetThreadForExecutor(DWORD targetProcessId, Executor exec, bool y
     PVOID sysInfoBuffer = VirtualAlloc(NULL, bufferSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (sysInfoBuffer == 0) {
         printf("[!] Injector-Thread: Cannot allocate mem for query information buffer\n");
-        return nullOptThread;
+        return {};
     }
 
     PVOID procBuffer = VirtualAlloc(NULL, bufferSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (procBuffer == 0) {
         printf("[!] Injector-Thread: Cannot allocate mem for query information buffers\n");
         VirtualFree(sysInfoBuffer, 0, MEM_RELEASE);
-        return nullOptThread;
+        return {};
     }
 
     // 1. Get the System Process/Thread info buffer first to verify states
@@ -627,7 +643,7 @@ OPTIMAL_THREAD GetThreadForExecutor(DWORD targetProcessId, Executor exec, bool y
         printf("[!] Injector-Thread: Cannot read SystemProcessInformation to find threads\n");
         VirtualFree(sysInfoBuffer, 0, MEM_RELEASE);
         VirtualFree(procBuffer, 0, MEM_RELEASE);
-        return nullOptThread;
+        return {};
     }
 
     // 2. Query our internal process handle table
@@ -642,7 +658,7 @@ OPTIMAL_THREAD GetThreadForExecutor(DWORD targetProcessId, Executor exec, bool y
         printf("[!] Injector-Thread: Cannot read ProcessHandleInformation to find threads\n");
         VirtualFree(sysInfoBuffer, 0, MEM_RELEASE);
         VirtualFree(procBuffer, 0, MEM_RELEASE);
-        return nullOptThread;
+        return {};
     }
 
     auto* localHandles = reinterpret_cast<PPROCESS_HANDLE_SNAPSHOT_INFORMATION>(procBuffer);
@@ -650,7 +666,7 @@ OPTIMAL_THREAD GetThreadForExecutor(DWORD targetProcessId, Executor exec, bool y
         printf("[!] Injector-Thread: No handles found in current process\n");
         VirtualFree(sysInfoBuffer, 0, MEM_RELEASE);
         VirtualFree(procBuffer, 0, MEM_RELEASE);
-        return nullOptThread;
+        return {};
     }
 
     std::vector<HANDLE> hThreads; // contains open thread handles to remote threads with full access
@@ -683,7 +699,7 @@ OPTIMAL_THREAD GetThreadForExecutor(DWORD targetProcessId, Executor exec, bool y
                     if (remoteTID == localTID) {
                         hThreads.push_back(hThreadLocal);
                         if (debug)
-                            printf("[+] Injector-Thread: Found a handle of thread tid=%i of remote process pid=%i in current process with full access\n", localTID, targetProcessId);
+                            printf("[+] Injector-Thread: Found a handle of thread tid=%-5i of remote process pid=%i in current process with full access\n", localTID, targetProcessId);
                     }
                 }
 
@@ -698,7 +714,7 @@ OPTIMAL_THREAD GetThreadForExecutor(DWORD targetProcessId, Executor exec, bool y
                 ) {
                     hThreads.push_back(hThread);
                     if (debug)
-                        printf("[+] Injector-Thread: Remote thread tid=%i can be opened from the current proc with full access\n", remoteTID);
+                        printf("[+] Injector-Thread: Remote thread tid=%-5i can be opened from the current proc with full access\n", remoteTID);
                 }
             }
             break; // found target pid, but no thread handles
@@ -714,11 +730,10 @@ OPTIMAL_THREAD GetThreadForExecutor(DWORD targetProcessId, Executor exec, bool y
     if (hThreads.empty()) {
         if (debug)
             printf("[!] Injector-Thread: No thread handles of remote process pid=%i could be found or opened with full access\n", targetProcessId);
-        return nullOptThread;
+        return {};
     }
 
-    // return the optimal for the given exec
-    return FindOptimalThread(hThreads, exec, yoloMode, debug);
+    return hThreads;
 }
 
 /*
@@ -731,7 +746,7 @@ OPTIMAL_THREAD GetThreadForExecutor(DWORD targetProcessId, Executor exec, bool y
 * 6. read back the memory to check if the execution was successful
 */
 // https://github.com/guidedhacking/GuidedHacking-Injector/blob/e3c6eab04943b10881a7039dc27ff964c79fcb64/GH%20Injector%20Library/Thread%20Hijacking.cpp#L10
-LOADER_RET HijackThread(HANDLE hProcess, HANDLE hThread, LPVOID pRemoteRoutine, LPVOID pRemoteArgs, bool zeroRetSuccess, bool debug) {
+LOADER_RET HijackThread(HANDLE hProcess, HANDLE hThread, LPVOID pRemoteRoutine, LPVOID pRemoteArgs, bool zeroRetSuccess) {
 
     // Suspend the target thread to safely modify its state
     if (SuspendThread(hThread) == (DWORD)-1) {
@@ -887,7 +902,7 @@ LOADER_RET HijackThread(HANDLE hProcess, HANDLE hThread, LPVOID pRemoteRoutine, 
     bool alreadyExecuting = false;
     uintptr_t timer = GetTickCount64();
     int loopCount = 0;
-    while (GetTickCount64() - timer < msMaxWaitForExecutor) {
+    while (noTimeout || GetTickCount64() - timer < msMaxWaitForExecutor) {
         loopCount++;
         Sleep(msSleepBetweenPolls);
 
@@ -967,7 +982,7 @@ bool HandleCleanup(HANDLE hProcess, std::vector<LPVOID> remoteAddrs, LPVOID loca
 }
 
 // see github.com/CCob/ThreadlessInject
-LOADER_RET ThreadlessInject(HANDLE hProc, LPVOID lpStart, LPVOID lpParameters, bool debug) {
+LOADER_RET ThreadlessInject(HANDLE hProc, LPVOID lpStart, LPVOID lpParameters) {
 
 	bool fancyShmancyNoRWX = false; // change here if RWX avoidance should be done (but then the shellcode fails when the injected process is ACG)
 
@@ -1245,7 +1260,7 @@ LOADER_RET ThreadlessInject(HANDLE hProc, LPVOID lpStart, LPVOID lpParameters, b
     // check execution of threadless hooker
     uintptr_t timer = GetTickCount64();
     int loopCount = 0;
-    while (GetTickCount64() - timer < msMaxWaitForExecutor) {
+    while (noTimeout || GetTickCount64() - timer < msMaxWaitForExecutor) {
         loopCount++;
         Sleep(msSleepBetweenPolls);
 
@@ -1295,7 +1310,7 @@ LOADER_RET ThreadlessInject(HANDLE hProc, LPVOID lpStart, LPVOID lpParameters, b
 }
 
 // execute lpStartAddress(lpParameter) with the given executor type in remote hProcess
-LOADER_RET ExecuteDllLoader(HANDLE hProcess, Executor exec, LPVOID lpStartAddress, LPVOID lpParameter, bool yoloMode, bool zeroRetSuccess, bool debug) {
+LOADER_RET ExecuteDllLoader(HANDLE hProcess, Executor exec, LPVOID lpStartAddress, LPVOID lpParameter, bool zeroRetSuccess) {
 
     if (debug) {
         printf("[*] Injector-Executor: Will do %s on 0x%p", GetExecutorTypeStr(exec).c_str(), lpStartAddress);
@@ -1313,10 +1328,15 @@ LOADER_RET ExecuteDllLoader(HANDLE hProcess, Executor exec, LPVOID lpStartAddres
         }
 
         printf("[*] Injector-Executor: Remote thread created on 0x%p now waiting for return...\n", lpStartAddress);
-        DWORD wait = WaitForSingleObject(hThread, msMaxWaitForExecutor);
-        if (wait == WAIT_TIMEOUT) {
-            printf("[!] Injector-Executor: Remote thread did not finish within timeout\n");
-            return timeout;
+        DWORD wait;
+        if (noTimeout) {
+			wait = WaitForSingleObject(hThread, INFINITE);
+        } else {
+			wait = WaitForSingleObject(hThread, msMaxWaitForExecutor);
+            if (wait == WAIT_TIMEOUT) {
+                printf("[!] Injector-Executor: Remote thread did not finish within timeout\n");
+                return timeout;
+            }
         }
 
         DWORD exitCode = 0;
@@ -1340,25 +1360,51 @@ LOADER_RET ExecuteDllLoader(HANDLE hProcess, Executor exec, LPVOID lpStartAddres
     }
 
     else if (exec == THREADLESS_INJECTION) {
-        return ThreadlessInject(hProcess, lpStartAddress, lpParameter, debug);
+        return ThreadlessInject(hProcess, lpStartAddress, lpParameter);
     }
 
     // other executors need an existing thread -> get the optimal one for the execType
-    OPTIMAL_THREAD optThread = GetThreadForExecutor(GetProcessId(hProcess), exec, yoloMode, debug);
-	HANDLE hThread = optThread.hThread;
-    Executor execUpdated = optThread.execType;
+	std::vector<HANDLE> hThreads = GetFullAccessThreads(GetProcessId(hProcess));
+    
+    if (yoloMode == 2) {
+		printf("[$] Injector-Executor: Super yolo mode enabled, will try to inject all %zu threads in the target process\n", hThreads.size());
+        
+        std::vector<std::thread> threads;
+        threads.reserve(hThreads.size());
 
-    if (optThread.hThread == NULL) {
+        for (const HANDLE& h : hThreads) {
+            threads.emplace_back([h, hProcess, lpStartAddress, lpParameter, zeroRetSuccess, exec]() {
+				if (exec == HIJACK_THREAD) {
+					HijackThread(hProcess, h, lpStartAddress, lpParameter, zeroRetSuccess);
+				}
+				else if (exec == QUEUE_USER_APC2) {
+					QUEUE_USER_APC_FLAGS flags = (QUEUE_USER_APC_FLAGS)QUEUE_USER_APC_SPECIAL_USER_APC;
+					if (debug)
+						printf("[+] Injector-Executor: About to queue 0x%p with QUEUE_USER_APC_SPECIAL_USER_APC\n", lpStartAddress);
+					QueueUserAPC2((PAPCFUNC)lpStartAddress, h, (ULONG_PTR)lpParameter, flags);
+				}
+            });
+        }
+
+        for (std::thread& t : threads) {
+            t.join();
+        }
+		return successful; // how could this not be successful? ~o.O~
+    }
+
+	// else find the optimal thread for the executor type
+    HANDLE hThread = FindOptimalThread(hThreads, exec);
+    if (hThread == NULL) {
         printf("[!] Injector-Executor: Failed to get any thread for %s\n", GetExecutorTypeStr(exec).c_str());
         return failed;
     }
+
     LOADER_RET ret = failed;
-    
-    if (execUpdated == HIJACK_THREAD) {
-        ret = HijackThread(hProcess, hThread, lpStartAddress, lpParameter, zeroRetSuccess, debug);
+    if (exec == HIJACK_THREAD) {
+        ret = HijackThread(hProcess, hThread, lpStartAddress, lpParameter, zeroRetSuccess);
     }
     
-    else if (execUpdated == QUEUE_USER_APC2) {
+    else if (exec == QUEUE_USER_APC2) {
         QUEUE_USER_APC_FLAGS flags = (QUEUE_USER_APC_FLAGS)QUEUE_USER_APC_SPECIAL_USER_APC;
         if (debug)
             printf("[+] Injector-Executor: About to queue 0x%p with QUEUE_USER_APC_SPECIAL_USER_APC\n", lpStartAddress);
@@ -1382,7 +1428,7 @@ LOADER_RET ExecuteDllLoader(HANDLE hProcess, Executor exec, LPVOID lpStartAddres
 
 // ------------------------ actual injectors ------------------------ //
 // Inject DLL into target process via CreateRemoteThread + LoadLibrary onto DLL path
-bool LoadLibraryInject(HANDLE hProcess, const std::string& dllPath, Executor exec, bool yoloMode, bool debug) {
+bool LoadLibraryInject(HANDLE hProcess, const std::string& dllPath, Executor exec) {
     // Allocate memory for DLL path in target
     size_t size = dllPath.length() + 1;
     LPVOID pDllPath = VirtualAllocEx(hProcess, nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -1406,7 +1452,7 @@ bool LoadLibraryInject(HANDLE hProcess, const std::string& dllPath, Executor exe
 
     // finally execute the dll loader with the given executor
     bool zeroRetSuccess = false; // loadlibrary returns addr (nonzero) when successful
-    LOADER_RET ret = ExecuteDllLoader(hProcess, exec, (LPVOID)LoadLibraryA, pDllPath, yoloMode, zeroRetSuccess, debug);
+    LOADER_RET ret = ExecuteDllLoader(hProcess, exec, (LPVOID)LoadLibraryA, pDllPath, zeroRetSuccess);
     if (ret == LOADER_RET::failed) {
         printf("[!] Injector-LoadLibrary: %s failed to load '%s' into remote process %i\n", GetExecutorTypeStr(exec).c_str(), dllPath.c_str(), GetProcessId(hProcess));
         return HandleCleanup(hProcess, { pDllPath }, NULL);
@@ -1423,7 +1469,7 @@ bool LoadLibraryInject(HANDLE hProcess, const std::string& dllPath, Executor exe
 
 // write dll to remote proc and handle patching from external -> minimal remote shellcode to setup
 // https://github.com/Paxai/DLLium/blob/de79b82bbeb011778b03022b21c0a9d623f3d813/DLLium/injection.cpp#L161
-bool HostMappedAndShellcodeLoaderInject(HANDLE hProcess, const std::string& dllPath, Executor exec, bool yoloMode, bool debug) {
+bool HostMappedAndShellcodeLoaderInject(HANDLE hProcess, const std::string& dllPath, Executor exec) {
 
     std::ifstream File(dllPath, std::ios::binary | std::ios::ate);
     if (File.fail()) { printf("[!] Injector-HostShell: Open file %s failed: %lu\n", dllPath.c_str(), GetLastError()); return false; }
@@ -1566,7 +1612,7 @@ bool HostMappedAndShellcodeLoaderInject(HANDLE hProcess, const std::string& dllP
     dllLoadingData.IATOrdinalFailed = (uintptr_t)nullptr;
     dllLoadingData.IATNameFailed = (uintptr_t)nullptr;
     dllLoadingData.RtlFailed = 0;
-    dllLoadingData.YoloMode = yoloMode;
+    dllLoadingData.YoloMode = TRUE ? yoloMode > 0 : FALSE;
     dllLoadingData.YoloWait = yoloBusyWait;
 
     // allocate memory for shellcode data in remote process
@@ -1608,7 +1654,7 @@ bool HostMappedAndShellcodeLoaderInject(HANDLE hProcess, const std::string& dllP
 
     // finally execute the dll loader with the given executor
     bool zeroRetSuccess = false; // a successful load should return 1 (TRUE)
-    LOADER_RET ret = ExecuteDllLoader(hProcess, exec, pRemoteDllLoadingShellcode, pRemoteDllLoadingData, yoloMode, zeroRetSuccess, debug);
+    LOADER_RET ret = ExecuteDllLoader(hProcess, exec, pRemoteDllLoadingShellcode, pRemoteDllLoadingData, zeroRetSuccess);
     if (ret == LOADER_RET::failed) {
         printf("[!] Injector-HostShell: Executor %s failed to execute in remote process %i\n", GetExecutorTypeStr(exec).c_str(), GetProcessId(hProcess));
         return HandleCleanup(hProcess, { pRemoteTargetBase, pRemoteDllLoadingData, pRemoteDllLoadingShellcode }, NULL);
@@ -1627,7 +1673,7 @@ bool HostMappedAndShellcodeLoaderInject(HANDLE hProcess, const std::string& dllP
     // get result of shellcode loader
     uintptr_t timer = GetTickCount64();
     int loopCount = 0;
-    while (GetTickCount64() - timer < msMaxWaitForExecutor) {
+    while (noTimeout || GetTickCount64() - timer < msMaxWaitForExecutor) {
         loopCount++;
         Sleep(msSleepBetweenPolls);
 
@@ -1659,7 +1705,7 @@ bool HostMappedAndShellcodeLoaderInject(HANDLE hProcess, const std::string& dllP
         }
 
         // if in yoloMode: there might've been some ignored errors, try to print them
-        if (yoloMode) {
+        if (yoloMode > 0) {
 
             // offsets to relevant information
             LPVOID pRemoteDllFailed = (LPBYTE)pRemoteDllLoadingData + offsetof(ShellcodeData, DllFailed);
@@ -1780,7 +1826,7 @@ bool HostMappedAndShellcodeLoaderInject(HANDLE hProcess, const std::string& dllP
 }
 
 // write dll to remote proc and call self-reflective loader (handles image address, system function resol., mem alloc, header copy, section copy, IAT resolution, relocations, and call DllMain)
-bool ReflectiveSelfLoaderInject(HANDLE hProcess, const std::string& dllPath, Executor exec, bool yoloMode, bool debug) {
+bool ReflectiveSelfLoaderInject(HANDLE hProcess, const std::string& dllPath, Executor exec) {
     // open dll file
     HANDLE fileHandle = CreateFileA(dllPath.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (fileHandle == INVALID_HANDLE_VALUE) { printf("[!] Injector-Reflective: CreateFile failed: %lu\n", GetLastError()); return false; }
@@ -1851,7 +1897,7 @@ bool ReflectiveSelfLoaderInject(HANDLE hProcess, const std::string& dllPath, Exe
 
     // finally execute the dll loader with the given executor
     bool zeroRetSuccess = false; // a successful load should return 1 (TRUE) (also dependent on reflective loader)
-    LOADER_RET ret = ExecuteDllLoader(hProcess, exec, lpRemoteLoaderEntry, NULL, yoloMode, zeroRetSuccess, debug);
+    LOADER_RET ret = ExecuteDllLoader(hProcess, exec, lpRemoteLoaderEntry, NULL, zeroRetSuccess);
     if (ret == LOADER_RET::failed) {
         printf("[!] Injector-Reflective: %s failed to load '%s' into remote process %i\n", GetExecutorTypeStr(exec).c_str(), dllPath.c_str(), GetProcessId(hProcess));
         return HandleCleanup(hProcess, { pRemoteTargetBase }, fileBuffer);
@@ -1867,7 +1913,7 @@ bool ReflectiveSelfLoaderInject(HANDLE hProcess, const std::string& dllPath, Exe
 }
 
 // Preparation for DLL injection
-bool InjectDll(DWORD pid, const std::string& dllPath, HANDLE hProcess, Injection injectType, Executor execType, bool yoloMode, bool debug) {
+bool InjectDll(DWORD pid, const std::string& dllPath, HANDLE hProcess, Injection injectType, Executor execType, int yoloModeOpt, bool debugOpt, bool noTimeoutOpt) {
     if (hProcess == NULL) {
         if (debug) {
             printf("[+] Injector: Opening pid=%i\n", pid);
@@ -1899,13 +1945,18 @@ bool InjectDll(DWORD pid, const std::string& dllPath, HANDLE hProcess, Injection
     }
     PrintGrantedAccess(hProcess, pid);
 
+    // set global options
+	yoloMode = yoloModeOpt;
+	debug = debugOpt;
+	noTimeout = noTimeoutOpt;
+
     switch (injectType) {
     case LOADLIBRARY_INJECTION:
-        return LoadLibraryInject(hProcess, dllPath, execType, yoloMode, debug);
+        return LoadLibraryInject(hProcess, dllPath, execType);
     case HOSTMAPPED_INJECTION:
-        return HostMappedAndShellcodeLoaderInject(hProcess, dllPath, execType, yoloMode, debug);
+        return HostMappedAndShellcodeLoaderInject(hProcess, dllPath, execType);
     case REFLECTIVE_INJECTION:
-        return ReflectiveSelfLoaderInject(hProcess, dllPath, execType, yoloMode, debug);
+        return ReflectiveSelfLoaderInject(hProcess, dllPath, execType);
     default:
         printf("[!] Injector: Unknown action\n");
         CloseHandle(hProcess);
