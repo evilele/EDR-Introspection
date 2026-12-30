@@ -17,8 +17,13 @@ const std::string testDllPath = GetCurrentExePath() + "TestDLL.dll"; // relative
 const std::string testExe = "TestEXE.exe";
 const std::string mitigationsTestExe = "MitigationsTest.exe";
 const std::string kduRelativePath = "tools\\kdu.exe";
+const std::string kduPrvOpt = " -prv 65"; // 65 = RootLaser.sys
 
-BOOL debug = TRUE;
+int t_yoloMode = 0;
+bool t_debug = true;
+bool t_noTimeout = false;
+
+int testExeMagicNrThreads = 7; // somehow the TestEXE.exe has 7 threads
 
 // used by the threadless injection technique
 std::string g_libThreadlessHook = "ntdll";
@@ -249,9 +254,11 @@ TEST_CASE("GetThreadForExecutor: Get best thread for Hijacking", "[hooker][getth
     TestProcess p;
     REQUIRE(p.Start(false, true));
 
-    OPTIMAL_THREAD optThread = GetThreadForExecutor(p.pid, HIJACK_THREAD, false, debug);
-    REQUIRE(optThread.hThread != NULL);
-    REQUIRE(optThread.score == 90);
+	std::vector<HANDLE> hThreads = GetFullAccessThreads(p.pid);
+	REQUIRE(hThreads.size() == testExeMagicNrThreads);
+
+    HANDLE hOptimalThread = FindOptimalThread(hThreads, HIJACK_THREAD);
+    REQUIRE(hOptimalThread != NULL);
 }
 
 TEST_CASE("GetThreadForExecutor: Get best thread for QueueAPC2", "[hooker][getthread]") {
@@ -261,9 +268,11 @@ TEST_CASE("GetThreadForExecutor: Get best thread for QueueAPC2", "[hooker][getth
     TestProcess p;
     REQUIRE(p.Start(false, true));
 
-    OPTIMAL_THREAD optThread = GetThreadForExecutor(p.pid, QUEUE_USER_APC2, false, debug);
-    REQUIRE(optThread.hThread != NULL);
-    REQUIRE(optThread.score == 100);
+    std::vector<HANDLE> hThreads = GetFullAccessThreads(p.pid);
+    REQUIRE(hThreads.size() == testExeMagicNrThreads);
+
+	HANDLE hOptimalThread = FindOptimalThread(hThreads, QUEUE_USER_APC2);
+	REQUIRE(hOptimalThread != NULL);
 }
 
 TEST_CASE("MitigationsTest: Signing levels behaviour", "[mitigations][signing]") {
@@ -283,11 +292,11 @@ TEST_CASE("MitigationsTest: Signing levels behaviour", "[mitigations][signing]")
         REQUIRE(signaturePolicy.AuditStoreSignedOnly == 0);
 
         // check dll loading with LoadLibrary does NOT work
-        REQUIRE(InjectDll(p.pid, testDllPath, NULL, LOADLIBRARY_INJECTION, CREATE_REMOTE_THREAD, false, debug) == false);
+        REQUIRE(InjectDll(p.pid, testDllPath, NULL, LOADLIBRARY_INJECTION, CREATE_REMOTE_THREAD, t_yoloMode, t_debug, t_noTimeout) == false);
 
         // check dll loading with HostMapped or ReflectiveInjection DOES work
-        REQUIRE(InjectDll(p.pid, testDllPath, NULL, HOSTMAPPED_INJECTION, CREATE_REMOTE_THREAD, false, debug) == true);
-        REQUIRE(InjectDll(p.pid, testDllPath, NULL, REFLECTIVE_INJECTION, CREATE_REMOTE_THREAD, false, debug) == true);
+        REQUIRE(InjectDll(p.pid, testDllPath, NULL, HOSTMAPPED_INJECTION, CREATE_REMOTE_THREAD, t_yoloMode, t_debug, t_noTimeout) == true);
+        REQUIRE(InjectDll(p.pid, testDllPath, NULL, REFLECTIVE_INJECTION, CREATE_REMOTE_THREAD, t_yoloMode, t_debug, t_noTimeout) == true);
     }
 
     SECTION("Check StoreSignedOnly mitigations") {
@@ -305,11 +314,11 @@ TEST_CASE("MitigationsTest: Signing levels behaviour", "[mitigations][signing]")
         REQUIRE(signaturePolicy.AuditStoreSignedOnly == 0);
 
         // check dll loading with LoadLibrary does NOT work
-        REQUIRE(InjectDll(p.pid, testDllPath, NULL, LOADLIBRARY_INJECTION, CREATE_REMOTE_THREAD, false, debug) == false);
+        REQUIRE(InjectDll(p.pid, testDllPath, NULL, LOADLIBRARY_INJECTION, CREATE_REMOTE_THREAD, t_yoloMode, t_debug, t_noTimeout) == false);
 
         // check dll loading with HostMapped or ReflectiveInjection DOES work
-        REQUIRE(InjectDll(p.pid, testDllPath, NULL, HOSTMAPPED_INJECTION, CREATE_REMOTE_THREAD, false, debug) == true);
-        REQUIRE(InjectDll(p.pid, testDllPath, NULL, REFLECTIVE_INJECTION, CREATE_REMOTE_THREAD, false, debug) == true);
+        REQUIRE(InjectDll(p.pid, testDllPath, NULL, HOSTMAPPED_INJECTION, CREATE_REMOTE_THREAD, t_yoloMode, t_debug, t_noTimeout) == true);
+        REQUIRE(InjectDll(p.pid, testDllPath, NULL, REFLECTIVE_INJECTION, CREATE_REMOTE_THREAD, t_yoloMode, t_debug, t_noTimeout) == true);
     }
 }
 
@@ -328,13 +337,15 @@ TEST_CASE("MitigationsTest: Signing level stripping", "[bypass][signing]") {
         REQUIRE(signaturePolicy.MitigationOptIn == 1);
 
         // check dll loading with LoadLibrary does NOT work (due to signing levels)
-        REQUIRE(InjectDll(p.pid, testDllPath, NULL, LOADLIBRARY_INJECTION, CREATE_REMOTE_THREAD, false, debug) == false);
+        REQUIRE(InjectDll(p.pid, testDllPath, NULL, LOADLIBRARY_INJECTION, CREATE_REMOTE_THREAD, t_yoloMode, t_debug, t_noTimeout) == false);
 
         // start kdu -pss to strip signing level requirements
+        std::string szCmdLine = kduRelativePath + kduPrvOpt + " -pss " + std::to_string(p.pid);
+        char* cmdLine = const_cast<char*>(szCmdLine.c_str());
+        printf("[+] MitigationsTest: Starting KDU to strip signing levels with command: %s\n", cmdLine);
+
         STARTUPINFOA si = { 0 };
         si.cb = sizeof(si);
-        std::string szCmdLine = kduRelativePath + " -prv 64 -pss " + std::to_string(p.pid);
-        char* cmdLine = const_cast<char*>(szCmdLine.c_str());
         PROCESS_INFORMATION pi{ 0 };
 
         REQUIRE(CreateProcessA(
@@ -360,7 +371,7 @@ TEST_CASE("MitigationsTest: Signing level stripping", "[bypass][signing]") {
 		REQUIRE(exitCode == TRUE); // kdu returns (exists) with TRUE (1) if it successfully stripped the mitigations
 
         // check dll loading with LoadLibrary DOES work (stripped signing levels)
-        REQUIRE(InjectDll(p.pid, testDllPath, NULL, LOADLIBRARY_INJECTION, CREATE_REMOTE_THREAD, false, debug) == true);
+        REQUIRE(InjectDll(p.pid, testDllPath, NULL, LOADLIBRARY_INJECTION, CREATE_REMOTE_THREAD, t_yoloMode, t_debug, t_noTimeout) == true);
     }
 }
 
@@ -382,32 +393,32 @@ TEST_CASE("MitigationsTest: ACG process mitigation behaviour", "[mitigations][ac
 
     SECTION("Check ACG mitigations with LoadLibrary and CreateRemoteThread") {
         SUCCEED("About to inject DLL..."); // force print of test headers
-        REQUIRE(InjectDll(p.pid, testDllPath, NULL, LOADLIBRARY_INJECTION, CREATE_REMOTE_THREAD, false, debug) == true);
+        REQUIRE(InjectDll(p.pid, testDllPath, NULL, LOADLIBRARY_INJECTION, CREATE_REMOTE_THREAD, t_yoloMode, t_debug, t_noTimeout) == true);
     }
 
     SECTION("Check ACG mitigations with LoadLibrary and HijackThread") {
         SUCCEED("About to inject DLL..."); // force print of test headers
-        REQUIRE(InjectDll(p.pid, testDllPath, NULL, LOADLIBRARY_INJECTION, HIJACK_THREAD, false, debug) == true);
+        REQUIRE(InjectDll(p.pid, testDllPath, NULL, LOADLIBRARY_INJECTION, HIJACK_THREAD, t_yoloMode, t_debug, t_noTimeout) == true);
     }
 
     SECTION("Check ACG mitigations with LoadLibrary and QueueUserAPC2") {
         SUCCEED("About to inject DLL..."); // force print of test headers
-        REQUIRE(InjectDll(p.pid, testDllPath, NULL, LOADLIBRARY_INJECTION, QUEUE_USER_APC2, false, debug) == true);
+        REQUIRE(InjectDll(p.pid, testDllPath, NULL, LOADLIBRARY_INJECTION, QUEUE_USER_APC2, t_yoloMode, t_debug, t_noTimeout) == true);
     }
 
     SECTION("Check ACG mitigations with LoadLibrary and Threadless") {
         SUCCEED("About to inject DLL..."); // force print of test headers
-        REQUIRE(InjectDll(p.pid, testDllPath, NULL, LOADLIBRARY_INJECTION, THREADLESS_INJECTION, false, debug) == true);
+        REQUIRE(InjectDll(p.pid, testDllPath, NULL, LOADLIBRARY_INJECTION, THREADLESS_INJECTION, t_yoloMode, t_debug, t_noTimeout) == true);
     }
 
     SECTION("Check ACG mitigations with HostMapped and CreateRemoteThread") {
         SUCCEED("About to inject DLL..."); // force print of test headers
-        REQUIRE(InjectDll(p.pid, testDllPath, NULL, HOSTMAPPED_INJECTION, CREATE_REMOTE_THREAD, false, debug) == true);
+        REQUIRE(InjectDll(p.pid, testDllPath, NULL, HOSTMAPPED_INJECTION, CREATE_REMOTE_THREAD, t_yoloMode, t_debug, t_noTimeout) == true);
     }
 
     SECTION("Check ACG mitigations with Reflective and CreateRemoteThread") {
         SUCCEED("About to inject DLL..."); // force print of test headers
-		REQUIRE(InjectDll(p.pid, testDllPath, NULL, REFLECTIVE_INJECTION, CREATE_REMOTE_THREAD, false, debug) == true);
+		REQUIRE(InjectDll(p.pid, testDllPath, NULL, REFLECTIVE_INJECTION, CREATE_REMOTE_THREAD, t_yoloMode, t_debug, t_noTimeout) == true);
     }
 }
 
@@ -428,10 +439,12 @@ TEST_CASE("MitigationsTest: ACG process mitigation and bypass behaviour", "[bypa
             std::this_thread::sleep_for(std::chrono::milliseconds(500)); // Give A 500ms to finish initialize before actually starting KDU
 
             // start kdu -pm to strip any mitigations
+            std::string szCmdLine = kduRelativePath + kduPrvOpt + " -pm " + std::to_string(p.pid);
+            char* cmdLine = const_cast<char*>(szCmdLine.c_str());
+            printf("[+] MitigationsTest: Starting KDU to strip process mitigations with command: %s\n", cmdLine);
+
             STARTUPINFOA si = { 0 };
             si.cb = sizeof(si);
-            std::string szCmdLine = kduRelativePath + " -prv 64 -pm " + std::to_string(p.pid);
-            char* cmdLine = const_cast<char*>(szCmdLine.c_str());
             PROCESS_INFORMATION pi{ 0 };
 
             BOOL ret = CreateProcessA(
@@ -503,7 +516,7 @@ void TestDllInjection(Injection injectionType, Executor execType) {
     ResetEtwEvent();
 
 	// inject the test DLL into the current process
-	bool injected = InjectDll(p.pid, testDllPath, NULL, injectionType, execType, false, debug);
+	bool injected = InjectDll(p.pid, testDllPath, NULL, injectionType, execType, t_yoloMode, t_debug, t_noTimeout);
 	Sleep(100); // wait for prints
 	REQUIRE(injected == true);
 
@@ -529,7 +542,8 @@ void TestDllInjection(Injection injectionType, Executor execType) {
 
 	// send the OpenProcess signal and verify that the NtOpenProcess hook was triggered and captured
 	p.TriggerAction();
-    REQUIRE(WaitForEtwEvent(3000, p.GetExplorerPid(), "NtOpenProcess with access 0x1fffff"));
+	const std::string expectedEventMessage = "NtOpenProcess " + std::to_string(p.pid) + "->" + std::to_string(p.GetExplorerPid()) + " with access 0x1fffff";
+    REQUIRE(WaitForEtwEvent(3000, p.GetExplorerPid(), expectedEventMessage));
 
     if (testUnloading) {
         if (injectionType != LOADLIBRARY_INJECTION) {
