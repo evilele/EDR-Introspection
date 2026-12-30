@@ -72,7 +72,7 @@ NTSTATUS NTAPI Hook_NtOpenProcess(
     int tpid = (int)(ClientId ? (ULONG_PTR)ClientId->UniqueProcess : 0);
     if (tpid >= 4 && tpid <= 0xFFFFFF) { // only log events for valid process handles
         char msg[MSG_LEN];
-        wsprintfA(msg, "NtOpenProcess with access 0x%lx", static_cast<LONG>(DesiredAccess));
+        wsprintfA(msg, "NtOpenProcess %i->%i with access 0x%lx", PID, tpid, static_cast<LONG>(DesiredAccess));
         emit_etw_msg_ns(msg, tpid, ns);
     }
     return TrueNtOpenProcess(ProcessHandle, DesiredAccess, ObjectAttributes, ClientId);
